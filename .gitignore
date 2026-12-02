@@ -1,0 +1,20 @@
+# ignora tudo por padrao
+/*
+
+# o que vai para o repositorio
+!/.gitignore
+!/README.md
+!/terraform/
+!/intranet/
+
+# nunca versionar
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.pem
+*.pub
+*.tfvars
+*.conf.wg
+.env
+/terraform/GUIA.md

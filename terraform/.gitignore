@@ -1,0 +1,6 @@
+# Nunca versionar: o state guarda as senhas em texto puro
+*.tfstate
+*.tfstate.*
+.terraform/
+*.pem
+*.tfvars
