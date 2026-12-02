@@ -1,0 +1,547 @@
+#!/bin/bash
+# log
+install -m 600 /dev/null /var/log/xpto-setup.log
+exec > >(tee -a /var/log/xpto-setup.log) 2>&1
+set -euo pipefail
+trap 'echo "ERRO na linha $LINENO"' ERR
+export DEBIAN_FRONTEND=noninteractive
+
+# variaveis
+IP_PUBLICO="${ip_publico}"
+SENHA_FTP="${senha_ftp}"
+SENHA_INTRANET="${senha_intranet}"
+SENHA_DB="${senha_db}"
+SENHA_DB_ROOT="${senha_db_root}"
+
+# swap
+fallocate -l 1G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+# pacotes
+apt-get update
+apt-get install -y fail2ban vsftpd docker.io docker-compose-v2 wireguard ufw \
+  apache2-utils openssl libpam-google-authenticator qrencode
+
+# usuarios
+for U in admxpto estagiario; do
+  useradd -m -s /bin/bash -c "XPTO $U" "$U"
+  install -d -m 700 -o "$U" -g "$U" "/home/$U/.ssh"
+  install -m 600 -o "$U" -g "$U" /home/ubuntu/.ssh/authorized_keys "/home/$U/.ssh/authorized_keys"
+done
+usermod -aG sudo,docker admxpto
+echo 'admxpto ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/admxpto
+chmod 440 /etc/sudoers.d/admxpto
+visudo -c
+chmod 750 /home/*
+sed -i 's/^HOME_MODE.*/HOME_MODE\t0750/' /etc/login.defs
+passwd -l root
+
+# ssh
+cat > /etc/ssh/sshd_config.d/01-hardening.conf <<'EOF'
+# XPTO - regras de seguranca do SSH
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AllowUsers ubuntu admxpto estagiario arquivos
+MaxAuthTries 3
+LoginGraceTime 30
+ClientAliveInterval 300
+ClientAliveCountMax 2
+X11Forwarding no
+EOF
+echo 'readonly TMOUT=600' > /etc/profile.d/timeout.sh
+
+# fail2ban
+cat > /etc/fail2ban/jail.local <<'EOF'
+[DEFAULT]
+bantime  = 10m
+findtime = 10m
+maxretry = 3
+
+[sshd]
+enabled = true
+port    = ssh
+backend = systemd
+EOF
+systemctl enable fail2ban
+systemctl restart fail2ban
+
+# script de chaves
+cat > /usr/local/sbin/xpto-chaves <<'EOF'
+#!/bin/bash
+# Gerenciamento de usuarios e chaves SSH - XPTO
+# Uso: xpto-chaves add USUARIO arquivo.pub | del USUARIO | list
+set -e
+CONF=/etc/ssh/sshd_config.d/01-hardening.conf
+LOG=/var/log/xpto-chaves.log
+
+[ "$(id -u)" -eq 0 ] || { echo "Rode com sudo"; exit 1; }
+log() { echo "$(date '+%F %T') [$SUDO_USER] $*" | tee -a "$LOG"; }
+
+case "$1" in
+  add)
+    USUARIO="$2"; CHAVE="$3"
+    [ -n "$USUARIO" ] && [ -f "$CHAVE" ] || { echo "Uso: $0 add USUARIO arquivo.pub"; exit 1; }
+    ssh-keygen -l -f "$CHAVE" >/dev/null || { echo "Chave invalida"; exit 1; }
+    id "$USUARIO" &>/dev/null || useradd -m -s /bin/bash "$USUARIO"
+    install -d -m 700 -o "$USUARIO" -g "$USUARIO" /home/$USUARIO/.ssh
+    cat "$CHAVE" >> /home/$USUARIO/.ssh/authorized_keys
+    chown "$USUARIO:$USUARIO" /home/$USUARIO/.ssh/authorized_keys
+    chmod 600 /home/$USUARIO/.ssh/authorized_keys
+    chmod 750 /home/$USUARIO
+    grep -qw "$USUARIO" <(grep ^AllowUsers "$CONF") || sed -i "s/^AllowUsers.*/& $USUARIO/" "$CONF"
+    sshd -t && systemctl reload ssh
+    log "ADD $USUARIO $(ssh-keygen -l -f "$CHAVE" | awk '{print $2}')"
+    ;;
+  del)
+    USUARIO="$2"
+    [ -n "$USUARIO" ] || { echo "Uso: $0 del USUARIO"; exit 1; }
+    rm -f /home/$USUARIO/.ssh/authorized_keys
+    sed -i "/^AllowUsers/s/ $USUARIO\b//" "$CONF"
+    sshd -t && systemctl reload ssh
+    log "DEL $USUARIO (acesso SSH removido)"
+    ;;
+  list)
+    for d in /home/*; do
+      u=$(basename "$d"); f="$d/.ssh/authorized_keys"
+      [ -f "$f" ] && echo "$u: $(wc -l < "$f") chave(s)" || echo "$u: sem chave"
+    done
+    grep ^AllowUsers "$CONF"
+    ;;
+  *) echo "Uso: $0 {add USUARIO arquivo.pub | del USUARIO | list}" ;;
+esac
+EOF
+chmod 750 /usr/local/sbin/xpto-chaves
+
+# sftp
+groupadd sftpxpto
+useradd -M -g sftpxpto -s /usr/sbin/nologin arquivos
+mkdir -p /srv/sftp/arquivos/uploads
+chown root:root /srv/sftp/arquivos
+chmod 755 /srv/sftp/arquivos
+chown arquivos:sftpxpto /srv/sftp/arquivos/uploads
+chmod 750 /srv/sftp/arquivos/uploads
+mkdir -p /etc/ssh/chaves
+cp /home/ubuntu/.ssh/authorized_keys /etc/ssh/chaves/arquivos
+chmod 644 /etc/ssh/chaves/arquivos
+
+cat > /etc/ssh/sshd_config.d/02-sftp.conf <<'EOF'
+# XPTO - usuarios do grupo sftpxpto: so SFTP, presos na propria pasta
+Match Group sftpxpto
+    ChrootDirectory /srv/sftp/%u
+    ForceCommand internal-sftp -l INFO
+    AuthorizedKeysFile /etc/ssh/chaves/%u
+    AllowTcpForwarding no
+    X11Forwarding no
+    PermitTTY no
+EOF
+sshd -t
+systemctl restart ssh
+
+# ftp
+useradd -M -d /srv/ftp/ftpxpto -s /usr/sbin/nologin ftpxpto
+echo "ftpxpto:$SENHA_FTP" | chpasswd
+grep -qx /usr/sbin/nologin /etc/shells || echo /usr/sbin/nologin >> /etc/shells
+mkdir -p /srv/ftp/ftpxpto/uploads
+chown root:root /srv/ftp/ftpxpto
+chmod 755 /srv/ftp/ftpxpto
+chown ftpxpto:ftpxpto /srv/ftp/ftpxpto/uploads
+chmod 750 /srv/ftp/ftpxpto/uploads
+echo ftpxpto > /etc/vsftpd.userlist
+
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout /etc/ssl/private/vsftpd.key \
+  -out /etc/ssl/certs/vsftpd.crt \
+  -subj "/C=BR/ST=SP/O=XPTO/CN=$IP_PUBLICO"
+chmod 600 /etc/ssl/private/vsftpd.key
+
+cp /etc/vsftpd.conf /etc/vsftpd.conf.bak
+cat > /etc/vsftpd.conf <<'EOF'
+listen=YES
+listen_ipv6=NO
+
+# Acesso
+anonymous_enable=NO
+local_enable=YES
+write_enable=YES
+local_umask=022
+
+# Lista branca
+userlist_enable=YES
+userlist_file=/etc/vsftpd.userlist
+userlist_deny=NO
+
+# Prender o usuario na pasta (chroot)
+chroot_local_user=YES
+user_sub_token=$USER
+local_root=/srv/ftp/$USER
+
+# Modo passivo
+pasv_enable=YES
+pasv_min_port=40000
+pasv_max_port=40100
+
+# TLS (FTPS)
+ssl_enable=YES
+rsa_cert_file=/etc/ssl/certs/vsftpd.crt
+rsa_private_key_file=/etc/ssl/private/vsftpd.key
+force_local_logins_ssl=YES
+force_local_data_ssl=YES
+ssl_tlsv1=YES
+ssl_sslv2=NO
+ssl_sslv3=NO
+require_ssl_reuse=NO
+ssl_ciphers=HIGH
+
+# Logs de auditoria
+xferlog_enable=YES
+xferlog_std_format=NO
+log_ftp_protocol=YES
+vsftpd_log_file=/var/log/vsftpd.log
+
+pam_service_name=vsftpd
+EOF
+echo "pasv_address=10.8.0.1" >> /etc/vsftpd.conf
+systemctl enable vsftpd
+systemctl restart vsftpd
+
+# docker
+systemctl enable --now docker
+mkdir -p /opt/intranet/{app,imagem,proxy,db}
+cd /opt/intranet
+
+# imagem
+cat > imagem/Dockerfile <<'EOF'
+# Imagem dos servidores web da intranet: Apache + PHP + driver do MariaDB
+FROM php:8.3-apache
+RUN docker-php-ext-install pdo_mysql
+EOF
+
+# app
+cat > app/index.php <<'EOF'
+<?php
+// Intranet XPTO - lista e cadastra funcionarios no MariaDB
+$servidor = getenv('SERVIDOR') ?: '?';
+$cor      = getenv('COR') ?: '#333';
+$msg = '';
+$erro = '';
+
+try {
+    // Conexao com o banco (container "db", na rede backend)
+    $pdo = new PDO(
+        'mysql:host=' . getenv('DB_HOST') . ';dbname=' . getenv('DB_NAME') . ';charset=utf8mb4',
+        getenv('DB_USER'),
+        getenv('DB_PASSWORD'),
+        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+    );
+
+    // Cadastro (formulario enviado por POST)
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $nome  = trim($_POST['nome'] ?? '');
+        $setor = trim($_POST['setor'] ?? '');
+        $ramal = trim($_POST['ramal'] ?? '');
+        if ($nome === '' || $setor === '' || mb_strlen($nome) > 100 || mb_strlen($setor) > 50 || mb_strlen($ramal) > 10) {
+            $erro = 'Preencha nome e setor (nome ate 100, setor ate 50, ramal ate 10 caracteres).';
+        } else {
+            // Prepared statement: evita SQL injection
+            $st = $pdo->prepare('INSERT INTO funcionarios (nome, setor, ramal) VALUES (?, ?, ?)');
+            $st->execute([$nome, $setor, $ramal]);
+            // Post/Redirect/Get: redireciona para um GET, assim o F5 nao reenvia o formulario
+            header('Location: ./?ok=' . urlencode($servidor), true, 303);
+            exit;
+        }
+    }
+
+    if (isset($_GET['ok'])) {
+        $msg = 'Funcionario cadastrado pelo servidor ' . $_GET['ok'] . '.';
+    }
+
+    $lista = $pdo->query('SELECT id, nome, setor, ramal FROM funcionarios ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+} catch (PDOException $e) {
+    $erro = 'Sem conexao com o banco de dados.';
+    $lista = [];
+}
+
+function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+?>
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intranet XPTO</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f3f5f7; color: #15202b; }
+  header { background: <?= h($cor) ?>; color: #fff; padding: 20px 16px; }
+  header h1 { margin: 0; font-size: 1.6rem; }
+  header p { margin: 4px 0 0; opacity: .9; }
+  main { max-width: 820px; margin: 0 auto; padding: 20px 16px; display: grid; gap: 20px; }
+  section { background: #fff; border: 1px solid #d9e0e7; border-radius: 10px; padding: 16px; }
+  h2 { margin: 0 0 10px; font-size: 1.1rem; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e5e9ee; }
+  th { font-size: .75rem; text-transform: uppercase; color: #5b6876; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; }
+  input { flex: 1 1 160px; padding: 8px; border: 1px solid #c6cfd8; border-radius: 6px; font: inherit; }
+  button { padding: 8px 16px; border: 0; border-radius: 6px; background: <?= h($cor) ?>; color: #fff; font: inherit; cursor: pointer; }
+  .ok { color: #1f7a45; } .erro { color: #b4372f; }
+  .tbl { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Intranet XPTO</h1>
+  <p>Atendido pelo SERVIDOR <?= h($servidor) ?> (web<?= h($servidor) ?>). Atualize a pagina para ver o balanceamento.</p>
+</header>
+<main>
+  <section>
+    <h2>Funcionarios (<?= count($lista) ?>)</h2>
+    <?php if ($msg): ?><p class="ok"><?= h($msg) ?></p><?php endif; ?>
+    <?php if ($erro): ?><p class="erro"><?= h($erro) ?></p><?php endif; ?>
+    <div class="tbl">
+    <table>
+      <tr><th>ID</th><th>Nome</th><th>Setor</th><th>Ramal</th></tr>
+      <?php foreach ($lista as $f): ?>
+      <tr><td><?= h($f['id']) ?></td><td><?= h($f['nome']) ?></td><td><?= h($f['setor']) ?></td><td><?= h($f['ramal']) ?></td></tr>
+      <?php endforeach; ?>
+    </table>
+    </div>
+  </section>
+  <section>
+    <h2>Cadastrar funcionario</h2>
+    <form method="post">
+      <input name="nome" placeholder="Nome" maxlength="100" required>
+      <input name="setor" placeholder="Setor" maxlength="50" required>
+      <input name="ramal" placeholder="Ramal" maxlength="10">
+      <button type="submit">Cadastrar</button>
+    </form>
+  </section>
+</main>
+</body>
+</html>
+EOF
+
+cat > app/saude.php <<'EOF'
+<?php
+// Usado pelo healthcheck do Docker
+echo "ok\n";
+EOF
+chmod -R a+rX app
+
+# nginx
+cat > proxy/nginx.conf <<'EOF'
+# Grupo de servidores. Round-robin e o padrao (um pedido para cada).
+# max_fails=2 fail_timeout=10s: 2 erros = servidor fora por 10 segundos.
+upstream intranet {
+    server web1:80 max_fails=2 fail_timeout=10s;
+    server web2:80 max_fails=2 fail_timeout=10s;
+}
+
+server {
+    listen 80;
+
+    # Autenticacao (htpasswd)
+    auth_basic           "Intranet XPTO";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+
+    location / {
+        proxy_pass http://intranet;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # Se um servidor falhar, tenta o outro na mesma requisicao
+        proxy_next_upstream error timeout http_502 http_503;
+        # Cabecalho que mostra qual container respondeu
+        add_header X-Servidor $upstream_addr always;
+    }
+
+    # Rota sem senha para verificar se o proxy esta vivo
+    location = /saude {
+        auth_basic off;
+        return 200 "ok\n";
+    }
+}
+EOF
+htpasswd -bc proxy/.htpasswd funcionario "$SENHA_INTRANET"
+chmod 644 proxy/.htpasswd
+
+# banco
+cat > db/init.sql <<'EOF'
+CREATE TABLE IF NOT EXISTS funcionarios (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  nome VARCHAR(100) NOT NULL,
+  setor VARCHAR(50) NOT NULL,
+  ramal VARCHAR(10)
+);
+INSERT INTO funcionarios (nome, setor, ramal) VALUES
+  ('Ana Souza', 'Financeiro', '2001'),
+  ('Bruno Lima', 'TI', '2002'),
+  ('Carla Mendes', 'RH', '2003');
+EOF
+
+cat > .env <<EOF
+DB_PASSWORD=$SENHA_DB
+DB_ROOT_PASSWORD=$SENHA_DB_ROOT
+EOF
+chgrp docker .env
+chmod 640 .env
+
+# compose
+cat > docker-compose.yml <<'EOF'
+services:
+  web1:
+    build: ./imagem
+    image: intranet-php:1.0
+    container_name: web1
+    environment:
+      SERVIDOR: "1"
+      COR: "#1565c0"
+      DB_HOST: db
+      DB_NAME: intranet
+      DB_USER: intranet
+      DB_PASSWORD: $${DB_PASSWORD}
+    volumes:
+      - ./app:/var/www/html:ro
+    networks: [frontend, backend]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1/saude.php') === false ? 1 : 0);"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  web2:
+    build: ./imagem
+    image: intranet-php:1.0
+    container_name: web2
+    environment:
+      SERVIDOR: "2"
+      COR: "#2e7d32"
+      DB_HOST: db
+      DB_NAME: intranet
+      DB_USER: intranet
+      DB_PASSWORD: $${DB_PASSWORD}
+    volumes:
+      - ./app:/var/www/html:ro
+    networks: [frontend, backend]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1/saude.php') === false ? 1 : 0);"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  db:
+    image: mariadb:11
+    container_name: db
+    command: --innodb-buffer-pool-size=64M
+    environment:
+      MARIADB_ROOT_PASSWORD: $${DB_ROOT_PASSWORD}
+      MARIADB_DATABASE: intranet
+      MARIADB_USER: intranet
+      MARIADB_PASSWORD: $${DB_PASSWORD}
+    volumes:
+      - dbdata:/var/lib/mysql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [backend]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  proxy:
+    image: nginx:alpine
+    container_name: proxy
+    ports:
+      - "80:80"
+    volumes:
+      - ./proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./proxy/.htpasswd:/etc/nginx/.htpasswd:ro
+    networks: [frontend]
+    depends_on: [web1, web2]
+    restart: unless-stopped
+
+networks:
+  frontend:
+  backend:
+    internal: true
+
+volumes:
+  dbdata:
+EOF
+docker compose up -d --build
+
+# vpn
+umask 077
+mkdir -p /etc/wireguard/chaves
+cd /etc/wireguard/chaves
+for N in servidor interno externo; do
+  wg genkey | tee "$N.key" | wg pubkey > "$N.pub"
+done
+SRV_PRIV=$(cat servidor.key); SRV_PUB=$(cat servidor.pub)
+INT_PRIV=$(cat interno.key);  INT_PUB=$(cat interno.pub)
+EXT_PRIV=$(cat externo.key);  EXT_PUB=$(cat externo.pub)
+
+cat > /etc/wireguard/wg0.conf <<EOF
+[Interface]
+Address = 10.8.0.1/24
+ListenPort = 51820
+PrivateKey = $SRV_PRIV
+
+[Peer]
+# perfil INTERNO - acesso a tudo
+PublicKey = $INT_PUB
+AllowedIPs = 10.8.0.2/32
+
+[Peer]
+# perfil EXTERNO - so a intranet
+PublicKey = $EXT_PUB
+AllowedIPs = 10.8.0.3/32
+EOF
+
+mkdir -p /home/admxpto/vpn
+for P in interno externo; do
+  [ "$P" = interno ] && IP=10.8.0.2 && PRIV=$INT_PRIV
+  [ "$P" = externo ] && IP=10.8.0.3 && PRIV=$EXT_PRIV
+  cat > "/home/admxpto/vpn/$P.conf" <<EOF
+[Interface]
+PrivateKey = $PRIV
+Address = $IP/32
+
+[Peer]
+PublicKey = $SRV_PUB
+Endpoint = $IP_PUBLICO:51820
+AllowedIPs = 10.8.0.0/24
+PersistentKeepalive = 25
+EOF
+done
+chown -R admxpto:admxpto /home/admxpto/vpn
+umask 022
+systemctl enable --now wg-quick@wg0
+
+# firewall
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow in on wg0 from 10.8.0.3 to any port 80 proto tcp comment 'VPN externo: intranet'
+ufw deny  in on wg0 from 10.8.0.3 comment 'VPN externo: resto bloqueado'
+ufw allow in on wg0 from 10.8.0.2 comment 'VPN interno: tudo'
+ufw allow 22/tcp comment 'SSH/SFTP'
+ufw allow 21/tcp comment 'FTP'
+ufw allow 40000:40100/tcp comment 'FTP passivo'
+ufw allow 51820/udp comment 'WireGuard'
+ufw --force enable
+
+# fim
+date > /var/log/xpto-setup-ok
+echo "XPTO: instalacao concluida"
